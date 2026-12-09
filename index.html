@@ -4620,6 +4620,198 @@ window.exImpGo = function(){
 
 
 window.exAddTF = function(){ const q = exNewQ('qcm'); q.options = ['True','False']; q.tf = true; q.needsKey = true; exDraft.questions.push(q); exRenderBuilder(); };
+
+/* ---------- 9. IMPORT INTELLIGENT : Word / PDF / photo / PNG → examen prêt à passer en ligne ----------
+   Word  : texte, titres, consignes, tableaux, « word box », IMAGES (une zone de réponse par image)
+   PDF   : texte (ou OCR si le PDF est scanné) + pages en image
+   Photo / PNG / JPG : lecture automatique du texte (OCR) + image d'origine conservée                      */
+const SM = {qs: [], title: '', busy: false, lang: 'eng+fra'};
+const smShrink = (url, maxPx, q) => new Promise(res=>{
+  const im = new Image(); im.onerror = ()=>res(url);
+  im.onload = ()=>{ const r = Math.min(1, maxPx / Math.max(im.width, im.height)), c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(im.width * r)); c.height = Math.max(1, Math.round(im.height * r));
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(im, 0, 0, c.width, c.height);
+    res(c.toDataURL('image/jpeg', q)); };
+  im.src = url; });
+async function smFit(url, maxPx, limitChars){ let out = url; for(let k = 0; k < 4; k++){ out = await smShrink(url, maxPx, 0.75); if(out.length < limitChars) break; maxPx = Math.round(maxPx * 0.75); } return out; }
+const smReadURL = f => new Promise((ok, ko)=>{ const rd = new FileReader(); rd.onload = ()=>ok(rd.result); rd.onerror = ()=>ko(new Error('Lecture impossible : ' + f.name)); rd.readAsDataURL(f); });
+const smT = el => (el.textContent || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+const smInfo = (texte, extra) => Object.assign({id: uid('q'), type: 'info', texte, points: 0, options: [], correct: 0, accept: '', img: ''}, extra || {});
+const smCourt = (texte, img, w) => Object.assign({id: uid('q'), type: 'court', texte, points: 1, options: [], correct: 0, accept: '', img: img || ''}, w ? {w} : {});
+const smLong = texte => ({id: uid('q'), type: 'long', texte, points: 2, options: [], correct: 0, accept: '', img: ''});
+const smIsFr = txt => ((String(txt).match(/\b(le|la|les|des|une?|et|est|nom|dans|pour|avec|quel|quelle)\b/gi) || []).length >= 4);
+
+/* ----- HTML (issu de Word) → éléments d'examen, dans l'ordre du document ----- */
+function smHtmlToItems(html){
+  const doc = new DOMParser().parseFromString('<body>' + html + '</body>', 'text/html');
+  const fr = smIsFr(smT(doc.body)), PIC = fr ? 'Image' : 'Picture';
+  const out = [], buf = []; let picN = 0, lastPics = false;
+  const allOf = (el, sel) => { const t = smT(el).replace(/\s/g, ''); if(!t) return false; const b = [...el.querySelectorAll(sel)].map(smT).join('').replace(/\s/g, ''); return b.length > 0 && b.length >= t.length - 2; };
+  const flush = ()=>{ if(!buf.length) return; const qs = exParseText(buf.join('\n'), ''); buf.length = 0; qs.forEach(q=>out.push(q)); };
+  const pic = (src, label, w)=>{ out.push(smCourt(label || (PIC + ' ' + (++picN)), src, w)); };
+  const WB = /^\s*(word\s*(box|bank)|banque\s+de\s+mots|mots?\s+[àa]\s+utiliser|liste\s+de\s+mots)/i;
+  const QW = /^(what|why|how|when|where|who|describe|write|explain|name|list|give|tell|compare|d[ée]crivez|[ée]crivez|expliquez|pourquoi|comment|quel(le)?s?|que|qu')\b.{3,}/i;
+  function handle(el){
+    const tag = el.nodeName;
+    if(tag === 'TABLE'){
+      flush(); const rows = [...el.querySelectorAll('tr')];
+      if(el.querySelector('img')){
+        rows.forEach(tr=>{ const cells = [...tr.children].filter(c=>c.querySelector('img') && c.querySelector('img').getAttribute('src')); if(!cells.length) return;
+          const w = ['full', 'full', 'half', 'third', 'c4', 'c5'][Math.min(cells.length, 5)];
+          cells.forEach(c=>pic(c.querySelector('img').getAttribute('src'), smT(c), w)); });
+        lastPics = true; return;
+      }
+      const rt = rows.map(tr=>[...tr.children].map(c=>{ const ps = [...c.querySelectorAll('p')].map(smT).filter(Boolean); return ps.length ? ps.join('\n') : smT(c); }));
+      const flat = rt.reduce((a, r)=>a.concat(r), []).filter(Boolean); if(!flat.length) return;
+      const joined = flat.join('\n');
+      if((rt.length === 1 && rt[0].length === 1) || WB.test(joined)) out.push(smInfo(joined));
+      else out.push(smInfo('', {tbl: JSON.stringify({h: true, r: rt})}));
+      lastPics = false; return;
+    }
+    if(tag === 'UL' || tag === 'OL'){
+      const items = [...el.children].filter(li=>li.nodeName === 'LI').map(smT).filter(Boolean); if(!items.length) return;
+      if(tag === 'UL' && lastPics){ const instr = buf.splice(0).join(' ').trim(); out.push(smInfo((instr ? instr + '\n' : '') + 'WORD BANK\n' + items.join(' • '))); lastPics = false; return; }
+      items.forEach((t, i)=>buf.push(tag === 'OL' ? (i + 1) + '. ' + t : t)); return;
+    }
+    if(tag === 'P' || /^H[1-6]$/.test(tag)){
+      const t = smT(el), im = el.querySelector('img');
+      if(im && im.getAttribute('src')){ flush(); pic(im.getAttribute('src'), '', 'full'); lastPics = true; }
+      if(!t) return;
+      if(allOf(el, 'strong,b') && t.length <= 90 && !/^\d{1,3}\s*[.)]/.test(t)){ flush(); out.push(smInfo(t, {_head: true})); picN = 0; lastPics = false; return; }
+      if(allOf(el, 'em,i') && t.length <= 160 && !/^\d{1,3}\s*[.)]/.test(t)){ flush(); const last = out[out.length - 1];
+        if(last && last._head && last.type === 'info'){ last.texte += '\n' + t; delete last._head; } else out.push(smInfo(t)); return; }
+      if(QW.test(t) && !/^\d{1,3}\s*[.)]/.test(t) && !buf.length){ out.push(smLong(t)); lastPics = false; return; }
+      buf.push(t); return;
+    }
+    [...el.children].forEach(handle);
+  }
+  [...doc.body.children].forEach(handle); flush();
+  out.forEach(q=>{ delete q._head; });
+  return out;
+}
+
+/* ----- lecteurs de fichiers ----- */
+async function smDocx(file){
+  if(typeof mammoth === 'undefined') await loadScript('https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js');
+  const r = await mammoth.convertToHtml({arrayBuffer: await file.arrayBuffer()}, {convertImage: mammoth.images.imgElement(async el=>{
+    try{ const b = await el.read('base64'); return {src: await smShrink('data:' + el.contentType + ';base64,' + b, 340, 0.62)}; }catch(e){ return {src: ''}; } })});
+  return smHtmlToItems(r.value);
+}
+async function smOcr(src, lang, label){
+  if(typeof Tesseract === 'undefined') await loadScript('https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.0.5/tesseract.min.js');
+  const r = await Tesseract.recognize(src, lang, {logger: m=>{ if(m.status === 'recognizing text') smStatus(label + ' ' + Math.round(m.progress * 100) + '%'); }});
+  return (r.data && r.data.text) || '';
+}
+// page (image) → éléments : image d'origine (facultative) + questions reconnues par OCR
+async function smPageItems(dataUrl, lang, keepImg, label){
+  const ocrSrc = await smShrink(dataUrl, 1900, 0.92);
+  const text = await smOcr(ocrSrc, lang, label);
+  const qs = exParseText(text, '');
+  const out = [];
+  if(keepImg || !qs.some(q=>q.type !== 'info')) out.push(smInfo(label, {img: await smFit(dataUrl, 1000, 170000), w: ''}));
+  if(!qs.length && text.replace(/\s/g, '').length > 10) out.push(smInfo(text.trim()));
+  qs.forEach(q=>out.push(q));
+  return out;
+}
+async function smImage(file, lang, keepImg){ return smPageItems(await smReadURL(file), lang, keepImg, file.name.replace(/\.[^.]+$/, '')); }
+async function smPdf(file, lang, keepImg){
+  if(typeof pdfjsLib === 'undefined') await loadScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const pdf = await pdfjsLib.getDocument({data: new Uint8Array(await file.arrayBuffer())}).promise, N = Math.min(pdf.numPages, 12);
+  let text = '';
+  for(let p = 1; p <= N; p++){ const tc = await (await pdf.getPage(p)).getTextContent(); let y = null, line = '';
+    tc.items.forEach(it=>{ const yy = it.transform ? Math.round(it.transform[5]) : 0; if(y !== null && Math.abs(yy - y) > 3){ text += line + '\n'; line = ''; } y = yy; line += it.str; }); text += line + '\n'; }
+  const scanned = text.replace(/\s/g, '').length < 20, out = [];
+  const render = async p=>{ const pg = await pdf.getPage(p), vp = pg.getViewport({scale: 1.8}), c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height;
+    await pg.render({canvasContext: c.getContext('2d'), viewport: vp}).promise; return c.toDataURL('image/jpeg', 0.9); };
+  if(scanned){ for(let p = 1; p <= N; p++){ smStatus('PDF scanné : page ' + p + ' / ' + N + '…'); out.push(...await smPageItems(await render(p), lang, keepImg, 'Page ' + p)); } return out; }
+  if(keepImg) for(let p = 1; p <= N; p++){ smStatus('Pages du PDF : ' + p + ' / ' + N + '…'); out.push(smInfo('Page ' + p, {img: await smFit(await render(p), 1000, 170000)})); }
+  exParseText(text, '').forEach(q=>out.push(q));
+  return out;
+}
+
+/* ----- finition : corrigé, points, poids ----- */
+function smApplyKey(qs, raw){
+  const map = {}; String(raw || '').split(/\r?\n/).forEach(l=>{ const m = l.match(/^\s*(\d{1,3})\s*[.):\-–=]\s*(.+?)\s*$/); if(m) map[+m[1]] = m[2]; });
+  let n = 0;
+  qs.forEach(q=>{ if(q.type === 'info') return; n++; const a = map[n]; if(a == null) return;
+    if(q.type === 'qcm'){ const L = a.trim().toUpperCase(); const k = /^[A-F]$/.test(L) ? L.charCodeAt(0) - 65 : q.options.findIndex(o=>o.trim().toLowerCase() === a.trim().toLowerCase()); if(k >= 0 && k < q.options.length){ q.correct = k; delete q.needsKey; } }
+    else if(q.type === 'court') q.accept = a.split(/\s*[;/]\s*/).filter(Boolean).join('; '); });
+}
+function smSetPoints(qs, total){
+  const real = qs.filter(q=>q.type !== 'info'); if(!real.length || !(total > 0)) return;
+  // parts égales par pas de 0,25 ; le reste est réparti sur les dernières questions pour que le total soit exact
+  const base = Math.max(0.25, Math.floor(total / real.length * 4) / 4);
+  real.forEach(q=>{ q.points = base; });
+  let rest = Math.round((total - base * real.length) * 4);
+  for(let i = real.length - 1; rest > 0 && i >= 0; i--, rest--) real[i].points += 0.25;
+}
+async function smShrinkAll(qs, maxPx){ for(const q of qs){ if(q.img && q.img.length > 6000 && !(q.type === 'info' && !q.w)) q.img = await smShrink(q.img, maxPx, 0.55); } }
+const smKB = qs => Math.round(JSON.stringify(qs).length / 1024);
+function smStatus(t){ const el = document.getElementById('smSt'); if(el) el.textContent = t; }
+
+/* ----- fenêtre ----- */
+(function(){ const m = document.createElement('div'); m.className = 'modal-overlay'; m.id = 'modalExamSmart';
+  m.innerHTML = `<div class="modal-card" style="width:700px;max-width:98vw;"><h3>📥 Importer un examen (Word · PDF · Photo · PNG)</h3>
+    <div class="subtle">Chargez l'examen tel quel : l'application lit le texte, les titres, les consignes, les tableaux, la « word box » et les <b>images</b>, puis prépare chaque question avec sa zone de réponse pour les élèves. Un clic de plus et il est en ligne.</div>
+    <div style="margin:12px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <label class="btn accent" style="display:inline-block !important;margin:0 !important;">📄 Word / PDF / image<input type="file" id="smFile" multiple accept=".docx,.pdf,.png,.jpg,.jpeg,.webp,.bmp,image/*" style="display:none;width:auto" onchange="smPick(this)"></label>
+      <label class="btn" style="display:inline-block !important;margin:0 !important;">📷 Prendre une photo<input type="file" id="smCam" accept="image/*" capture="environment" style="display:none;width:auto" onchange="smPick(this)"></label>
+      <span class="subtle" id="smSt"></span></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+      <div><label>Langue de l'examen (lecture des photos / scans)</label><select id="smLang" onchange="SM.lang=this.value"><option value="eng+fra">English + Français</option><option value="eng">English</option><option value="fra">Français</option><option value="ara+fra">العربية + Français</option></select></div>
+      <div><label>Total des points</label><input type="number" id="smTotal" min="1" max="200" value="20" onchange="smRefresh()"></div></div>
+    <label class="ex-chk" style="margin-top:10px !important;"><input type="checkbox" id="smKeep" style="width:auto" checked> Garder l'image d'origine de chaque page (photos, scans, PDF) au-dessus des questions</label>
+    <label style="margin-top:10px;">Réponses (corrigé) — facultatif</label>
+    <textarea id="smKey" rows="4" style="font-family:inherit;" placeholder="1. grate&#10;2. whisk ; wisk&#10;3. B" oninput="smRefresh()"></textarea>
+    <div class="subtle">Une ligne par question, dans l'ordre (images comprises). Plusieurs réponses acceptées : séparez-les par <b>;</b>. Sans corrigé, les réponses restent à corriger à la main.</div>
+    <div id="smSum" class="subtle" style="margin:10px 0;"></div>
+    <div id="smPrev" style="max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:6px;padding:6px 10px;display:none;font-size:13px;"></div>
+    <div class="modal-actions"><button class="btn" onclick="closeModal('modalExamSmart')">Annuler</button><button class="btn accent" id="smGo" disabled onclick="smCreate()">Créer l'examen</button></div></div>`;
+  document.body.appendChild(m); })();
+window.smOpen = function(){ SM.raw = []; SM.qs = []; document.getElementById('smSum').textContent = ''; document.getElementById('smPrev').style.display = 'none'; document.getElementById('smGo').disabled = true; smStatus(''); document.getElementById('smKey').value = ''; openModal('modalExamSmart'); };
+window.smPick = async function(inp){
+  const files = [...(inp.files || [])]; inp.value = ''; if(!files.length || SM.busy) return;
+  SM.busy = true; SM.raw = []; SM.title = ''; const lang = document.getElementById('smLang').value, keep = document.getElementById('smKeep').checked;
+  document.getElementById('smGo').disabled = true;
+  try{
+    for(const f of files){ const n = f.name.toLowerCase(); smStatus('Lecture de ' + f.name + '…');
+      if(/\.docx$/.test(n)) SM.raw.push(...await smDocx(f));
+      else if(/\.pdf$/.test(n)) SM.raw.push(...await smPdf(f, lang, keep));
+      else if(/^image\//.test(f.type) || /\.(png|jpe?g|webp|bmp)$/.test(n)) SM.raw.push(...await smImage(f, lang, keep));
+      else if(/\.doc$/.test(n)) throw new Error('Ancien format .doc : ouvrez-le dans Word et enregistrez-le en .docx.');
+      else throw new Error('Format non pris en charge : ' + f.name);
+      if(!SM.title) SM.title = f.name.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' ').replace(/\s*\(\d+\)\s*$/, '').trim(); }
+    if(smKB(SM.raw) > 650){ smStatus('Réduction des images pour respecter la limite Firestore…'); await smShrinkAll(SM.raw, 240); }
+    smStatus('✓ ' + files.map(f=>f.name).join(', ')); smRefresh();
+  }catch(e){ smStatus('⚠ ' + (e.message || 'Lecture impossible.')); console.error(e); }
+  SM.busy = false;
+};
+window.smRefresh = function(){
+  if(!SM.raw || !SM.raw.length) return;
+  SM.qs = JSON.parse(JSON.stringify(SM.raw));
+  smApplyKey(SM.qs, document.getElementById('smKey').value);
+  smSetPoints(SM.qs, parseFloat(document.getElementById('smTotal').value) || 20);
+  const real = SM.qs.filter(q=>q.type !== 'info'), pics = SM.qs.filter(q=>q.img).length, kb = smKB(SM.qs);
+  const by = t=>real.filter(q=>q.type === t).length, keyed = real.filter(q=>(q.type === 'court' && q.accept) || (q.type === 'qcm' && !q.needsKey)).length;
+  const sum = document.getElementById('smSum'), prev = document.getElementById('smPrev'), go = document.getElementById('smGo');
+  if(!real.length){ sum.innerHTML = '⚠ Aucune question reconnue. Essayez une photo plus nette, une autre langue de lecture, ou le fichier Word.'; go.disabled = true; prev.style.display = 'none'; return; }
+  sum.innerHTML = '✓ <b>' + real.length + '</b> question(s) : ' + by('qcm') + ' choix multiple, ' + by('court') + ' réponse courte, ' + by('long') + ' rédaction · ' + (SM.qs.length - real.length) + ' consigne(s)/texte(s) · ' + pics + ' image(s) · réponses connues : ' + keyed + ' / ' + real.length + ' · poids ≈ ' + kb + ' Ko' + (kb > 800 ? ' <b style="color:var(--danger)">⚠ trop lourd (limite 1 Mo)</b>' : '');
+  let n = 0;
+  prev.style.display = 'block';
+  prev.innerHTML = SM.qs.map(q=>{ const im = q.img ? '🖼 ' : '', t = exEsc((q.texte || (q.tbl ? '[tableau]' : '')).split('\n')[0].slice(0, 80));
+    return q.type === 'info' ? `<div style="margin:6px 0;color:var(--ink-soft)">¶ ${im}${t}</div>` : `<div style="margin:3px 0"><b>Q${++n}</b> ${im}${t} <span class="subtle">· ${exEsc(EX_TYPES[q.type])} · ${exFmt(q.points)} pt</span></div>`; }).join('');
+  go.disabled = kb > 900;
+};
+window.smCreate = function(){
+  if(!SM.qs.length) return;
+  openExamBuilder(); exDraft.titre = SM.title || 'Examen importé';
+  if(!exDraft.matiere && /[a-z]/i.test(SM.title) && !smIsFr(SM.title)) exDraft.matiere = exDraft.matiere || '';
+  SM.qs.forEach(q=>exDraft.questions.push(q)); closeModal('modalExamSmart'); exRenderBuilder();
+  const miss = SM.qs.filter(q=>q.type === 'court' && !q.accept).length;
+  alert('Examen créé en brouillon : ' + SM.qs.filter(q=>q.type !== 'info').length + ' question(s).\n\nÉtapes suivantes :\n1. Vérifiez / corrigez les questions (↑ ↓ ✕).\n2. Choisissez la ou les classes.\n3. Enregistrez le brouillon puis cliquez sur « Ouvrir » : le lien et le QR code sont prêts pour les élèves.' + (miss ? '\n\nℹ ' + miss + ' question(s) sans réponse attendue : elles seront à corriger à la main (ou ajoutez les réponses acceptées).' : ''));
+};
+(function(){ const nb = document.querySelector("#page-examen-ligne button[onclick*='openExamBuilder']"); if(nb){ const b = document.createElement('button'); b.className = 'btn accent'; b.textContent = '📥 Importer un examen (Word / PDF / Photo)'; b.onclick = smOpen; nb.before(b); nb.before(' '); } })();
 })();
 
 </script>
